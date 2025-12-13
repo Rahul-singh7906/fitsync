@@ -1,0 +1,42 @@
+# ============================================
+# Files to SKIP when building Docker image
+# (Makes build faster, image smaller)
+# ============================================
+
+# Dependencies (will be installed fresh in container)
+node_modules
+
+# Next.js build output (will be built fresh)
+.next
+
+# Git files (not needed in container)
+.git
+.gitignore
+
+# Development files
+*.md
+.env.local
+.env.development
+
+# IDE/Editor files
+.vscode
+.idea
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Test files
+*.test.js
+*.spec.js
+__tests__
+
+# Logs
+*.log
+npm-debug.log*
+
+# Cookies are mounted separately, not baked into image
+# (commented out - we DO want to copy the example file)
+# cookies/

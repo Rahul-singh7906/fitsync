@@ -28,6 +28,8 @@ function isProductionMode(): boolean {
 // Fetch DM link using Python instagrapi (can access generic_xma messages)
 async function fetchDMWithPython(creatorUsername?: string): Promise<PythonDMResult> {
   return new Promise((resolve) => {
+    console.log('[PYTHON] Starting Python DM fetch...');
+
     // Use production script if multiple accounts are configured
     const productionScript = path.join(process.cwd(), 'scripts', 'fetch_dm_link_production.py');
     const v3Script = path.join(process.cwd(), 'scripts', 'fetch_dm_link_v3.py');
@@ -36,20 +38,36 @@ async function fetchDMWithPython(creatorUsername?: string): Promise<PythonDMResu
     let scriptPath: string;
     if (isProductionMode() && fs.existsSync(productionScript)) {
       scriptPath = productionScript;
-      console.log('Using production mode with account pooling');
+      console.log('[PYTHON] Using production mode with account pooling');
     } else if (fs.existsSync(v3Script)) {
       scriptPath = v3Script;
+      console.log('[PYTHON] Using v3 script:', v3Script);
     } else if (fs.existsSync(fallbackScript)) {
       scriptPath = fallbackScript;
+      console.log('[PYTHON] Using fallback script:', fallbackScript);
     } else {
+      console.log('[PYTHON ERROR] No Python script found!');
       resolve({ success: false, error: 'Python script not found' });
       return;
     }
 
-    const args = creatorUsername ? [scriptPath, creatorUsername] : [scriptPath];
-    const pythonProcess = spawn('python', args, {
+    // Build command arguments - pass creator username with --creator flag
+    const args = [scriptPath];
+    if (creatorUsername) {
+      args.push('--creator', creatorUsername);
+      args.push('--wait', '60'); // Wait up to 60 seconds for the DM
+      console.log(`[PYTHON] Filtering DMs for creator: @${creatorUsername}`);
+    }
+
+    console.log('[PYTHON] Spawning process with args:', args.join(' '));
+    const startTime = Date.now();
+
+    // Use python3 on Linux/Docker, python on Windows
+    const pythonCmd = process.platform === 'win32' ? 'python' : 'python3';
+
+    const pythonProcess = spawn(pythonCmd, args, {
       cwd: process.cwd(),
-      env: { ...process.env },
+      env: process.env,
     });
 
     let stdout = '';
@@ -57,37 +75,52 @@ async function fetchDMWithPython(creatorUsername?: string): Promise<PythonDMResu
 
     pythonProcess.stdout.on('data', (data) => {
       stdout += data.toString();
+      console.log('[PYTHON STDOUT]', data.toString().trim());
     });
 
     pythonProcess.stderr.on('data', (data) => {
       stderr += data.toString();
+      // Print each line of stderr for real-time logging
+      const lines = data.toString().split('\n');
+      lines.forEach((line: string) => {
+        if (line.trim()) {
+          console.log('[PYTHON LOG]', line);
+        }
+      });
     });
 
     pythonProcess.on('close', (code) => {
+      const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+      console.log(`[PYTHON] Process exited with code ${code} after ${duration}s`);
+
       if (code !== 0) {
-        console.error('Python script stderr:', stderr);
-        resolve({ success: false, error: `Python script failed with code ${code}` });
+        console.error('[PYTHON ERROR] Non-zero exit code. Full stderr:', stderr);
+        resolve({ success: false, error: `Python script failed with code ${code}: ${stderr.slice(-200)}` });
         return;
       }
 
       try {
+        console.log('[PYTHON] Raw stdout:', stdout.trim());
         const result = JSON.parse(stdout.trim());
+        console.log('[PYTHON] Parsed result:', JSON.stringify(result, null, 2));
         resolve(result);
       } catch (e) {
-        console.error('Failed to parse Python output:', stdout);
+        console.error('[PYTHON ERROR] Failed to parse JSON output:', stdout);
         resolve({ success: false, error: 'Failed to parse Python script output' });
       }
     });
 
     pythonProcess.on('error', (err) => {
+      console.error('[PYTHON ERROR] Failed to spawn process:', err);
       resolve({ success: false, error: `Failed to spawn Python: ${err.message}` });
     });
 
-    // Timeout after 45 seconds (v3 script has internal retries)
+    // Timeout after 90 seconds (v3 script has internal retries and waits for DM)
     setTimeout(() => {
+      console.log('[PYTHON TIMEOUT] Killing process after 90s');
       pythonProcess.kill();
-      resolve({ success: false, error: 'Python script timeout' });
-    }, 45000);
+      resolve({ success: false, error: 'Python script timeout after 90s' });
+    }, 90000);
   });
 }
 
@@ -99,15 +132,24 @@ function loadBrowserCookies(): { sessionId: string; csrfToken: string; dsUserId:
       return null;
     }
 
-    const cookies = JSON.parse(fs.readFileSync(COOKIES_PATH, 'utf-8'));
+    const rawCookies = JSON.parse(fs.readFileSync(COOKIES_PATH, 'utf-8'));
     let sessionId = '';
     let csrfToken = '';
     let dsUserId = '';
 
-    for (const cookie of cookies) {
-      if (cookie.name === 'sessionid') sessionId = cookie.value;
-      if (cookie.name === 'csrftoken') csrfToken = cookie.value;
-      if (cookie.name === 'ds_user_id') dsUserId = cookie.value;
+    // Handle both formats: array of cookie objects or simple dict
+    if (Array.isArray(rawCookies)) {
+      // Array format from browser export
+      for (const cookie of rawCookies) {
+        if (cookie.name === 'sessionid') sessionId = cookie.value;
+        if (cookie.name === 'csrftoken') csrfToken = cookie.value;
+        if (cookie.name === 'ds_user_id') dsUserId = cookie.value;
+      }
+    } else {
+      // Simple dict format
+      sessionId = rawCookies.sessionid || '';
+      csrfToken = rawCookies.csrftoken || '';
+      dsUserId = rawCookies.ds_user_id || '';
     }
 
     if (sessionId && csrfToken && dsUserId) {
@@ -155,51 +197,74 @@ export async function waitForDMLink(timeoutMs: number = 60000, creatorUsername?:
   const startTime = Date.now();
   let pollInterval = 8000; // Check every 8 seconds to avoid rate limits
   let rateLimitedUntil = 0;
+  let attemptCount = 0;
 
-  console.log(`Waiting up to ${timeoutMs/1000}s for DM with link...`);
+  console.log(`[waitForDMLink] Starting - timeout: ${timeoutMs/1000}s, creator: @${creatorUsername || 'any'}`);
 
   while (Date.now() - startTime < timeoutMs) {
+    attemptCount++;
+    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+    console.log(`[waitForDMLink] Attempt ${attemptCount} (elapsed: ${elapsed}s)`);
+
     // If rate limited, wait before trying again
     if (Date.now() < rateLimitedUntil) {
       const waitTime = rateLimitedUntil - Date.now();
-      console.log(`Rate limited, waiting ${Math.ceil(waitTime/1000)}s...`);
+      console.log(`[waitForDMLink] Rate limited, waiting ${Math.ceil(waitTime/1000)}s...`);
       await new Promise(resolve => setTimeout(resolve, Math.min(waitTime, pollInterval)));
       continue;
     }
 
     // Try Python instagrapi first (can access generic_xma auto-DM messages)
-    console.log('Trying Python instagrapi for DM fetch...');
+    console.log('[waitForDMLink] Calling Python instagrapi...');
+    const pythonStartTime = Date.now();
     const pythonResult = await fetchDMWithPython(creatorUsername);
+    const pythonDuration = ((Date.now() - pythonStartTime) / 1000).toFixed(1);
+    console.log(`[waitForDMLink] Python call completed in ${pythonDuration}s`);
 
     if (pythonResult.success && (pythonResult.link || pythonResult.links)) {
-      console.log('Found links via Python:', pythonResult.links || [pythonResult.link]);
+      console.log('[waitForDMLink] SUCCESS! Found links via Python:', pythonResult.links || [pythonResult.link]);
       return pythonResult;
     }
+
+    console.log('[waitForDMLink] Python result:', JSON.stringify(pythonResult));
 
     // Handle rate limiting
     if (pythonResult.error === 'rate_limited' && pythonResult.retry_after) {
       rateLimitedUntil = Date.now() + (pythonResult.retry_after * 1000);
       pollInterval = Math.min(pollInterval * 1.5, 30000); // Increase poll interval
-      console.log(`Rate limited, will retry in ${pythonResult.retry_after}s`);
+      console.log(`[waitForDMLink] Rate limited, will retry in ${pythonResult.retry_after}s`);
       await new Promise(resolve => setTimeout(resolve, pollInterval));
       continue;
     }
 
-    // Fallback to web API
-    console.log('Python approach failed, trying web API...');
-    const webResult = await getLatestDMLink();
+    // Check if we should try web API fallback (only if Python had an error, not just "no DM found")
+    if (pythonResult.error && !pythonResult.error.includes('No DM')) {
+      console.log('[waitForDMLink] Python had error, trying web API fallback...');
+      const webResult = await getLatestDMLink();
 
-    if (webResult.success && webResult.link) {
-      return webResult;
+      if (webResult.success && webResult.link) {
+        console.log('[waitForDMLink] SUCCESS! Found link via web API:', webResult.link);
+        return webResult;
+      }
+      console.log('[waitForDMLink] Web API result:', JSON.stringify(webResult));
     }
 
-    console.log('No link yet, waiting...');
+    // If Python says "no DM found from creator", that's the actual result - return it
+    // Don't keep retrying indefinitely
+    if (pythonResult.error && pythonResult.error.includes('No DM')) {
+      console.log('[waitForDMLink] No DM from creator yet, waiting before retry...');
+    }
+
+    console.log(`[waitForDMLink] No link found, waiting ${pollInterval/1000}s before next attempt...`);
     await new Promise(resolve => setTimeout(resolve, pollInterval));
   }
 
+  const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
+  console.log(`[waitForDMLink] TIMEOUT after ${totalTime}s and ${attemptCount} attempts`);
+
   return {
     success: false,
-    error: 'Timeout waiting for DM with link'
+    error: `Timeout waiting for DM with link after ${totalTime}s`
   };
 }
 
@@ -210,15 +275,30 @@ function loadAllCookies(): { cookieString: string; csrfToken: string } | null {
       return null;
     }
 
-    const cookies = JSON.parse(fs.readFileSync(COOKIES_PATH, 'utf-8'));
+    const rawCookies = JSON.parse(fs.readFileSync(COOKIES_PATH, 'utf-8'));
     let csrfToken = '';
+    let cookieString = '';
 
-    const cookieString = cookies
-      .map((cookie: { name: string; value: string }) => {
-        if (cookie.name === 'csrftoken') csrfToken = cookie.value;
-        return `${cookie.name}=${cookie.value}`;
-      })
-      .join('; ');
+    // Handle both formats: array of cookie objects or simple dict
+    if (Array.isArray(rawCookies)) {
+      // Array format from browser export
+      cookieString = rawCookies
+        .map((cookie: { name: string; value: string }) => {
+          if (cookie.name === 'csrftoken') csrfToken = cookie.value;
+          return `${cookie.name}=${cookie.value}`;
+        })
+        .join('; ');
+    } else {
+      // Simple dict format
+      csrfToken = rawCookies.csrftoken || '';
+      const cookiePairs: string[] = [];
+      for (const [key, value] of Object.entries(rawCookies)) {
+        if (value && typeof value === 'string') {
+          cookiePairs.push(`${key}=${value}`);
+        }
+      }
+      cookieString = cookiePairs.join('; ');
+    }
 
     return csrfToken ? { cookieString, csrfToken } : null;
   } catch {

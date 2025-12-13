@@ -1,0 +1,35 @@
+# ============================================
+# Docker Compose for FetchLink
+#
+# Usage:
+#   Build:   docker-compose build
+#   Run:     docker-compose up
+#   Stop:    docker-compose down
+#   Logs:    docker-compose logs -f
+# ============================================
+
+services:
+  fetchlink:
+    # Build from our Dockerfile
+    build: .
+
+    # Container name (easier to reference)
+    container_name: fetchlink
+
+    # Map port 3000 inside container to 3000 outside
+    ports:
+      - "3000:3000"
+
+    # Mount cookies folder from host to container
+    # This way you can update cookies without rebuilding
+    volumes:
+      - ./cookies:/app/cookies
+
+    # Restart automatically if it crashes
+    restart: unless-stopped
+
+    # Environment variables
+    environment:
+      - NODE_ENV=production
+      # Tell Puppeteer where Chrome is
+      - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium

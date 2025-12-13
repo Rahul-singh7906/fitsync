@@ -189,7 +189,36 @@ async function loadCookies(): Promise<Cookie[]> {
   try {
     if (fs.existsSync(COOKIES_PATH)) {
       const cookiesData = fs.readFileSync(COOKIES_PATH, 'utf-8');
-      return JSON.parse(cookiesData);
+      const rawCookies = JSON.parse(cookiesData);
+
+      // Handle both formats: array of cookie objects or simple dict
+      if (Array.isArray(rawCookies)) {
+        // Already in array format (Puppeteer Cookie format)
+        return rawCookies;
+      } else {
+        // Simple dict format - convert to Puppeteer Cookie format
+        const cookies: Cookie[] = [];
+        const cookieNames = ['sessionid', 'csrftoken', 'ds_user_id', 'mid', 'ig_did', 'ig_nrcb', 'rur', 'datr'];
+
+        for (const name of cookieNames) {
+          if (rawCookies[name]) {
+            cookies.push({
+              name: name,
+              value: rawCookies[name],
+              domain: '.instagram.com',
+              path: '/',
+              httpOnly: name === 'sessionid' || name === 'datr',
+              secure: true,
+              sameSite: 'None' as const,
+              expires: -1, // Session cookie
+              size: name.length + String(rawCookies[name]).length,
+              session: true,
+            });
+          }
+        }
+
+        return cookies;
+      }
     }
   } catch (error) {
     console.error('Error loading cookies:', error);
@@ -778,13 +807,20 @@ export async function fetchInstagramLink(
   let browser: Browser | null = null;
 
   try {
-    console.log('Starting Instagram automation...');
+    console.log('\n' + '='.repeat(60));
+    console.log('[STEP 1/10] STARTING INSTAGRAM AUTOMATION');
+    console.log('='.repeat(60));
     console.log('Reel URL:', reelUrl);
     console.log('Keyword:', keyword);
+    console.log('Timestamp:', new Date().toISOString());
 
     // Launch browser
+    // Use system Chromium in Docker, or default Puppeteer Chrome locally
+    const executablePath = process.env.PUPPETEER_EXECUTABLE_PATH || undefined;
+
     browser = await puppeteer.launch({
       headless: true, // Run in background without showing browser
+      executablePath, // Use system Chrome in Docker
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
@@ -792,6 +828,7 @@ export async function fetchInstagramLink(
         '--disable-accelerated-2d-canvas',
         '--disable-gpu',
         '--window-size=1280,800',
+        '--single-process', // Helps in Docker environment
       ],
       defaultViewport: {
         width: 1280,
@@ -799,6 +836,7 @@ export async function fetchInstagramLink(
       },
     });
 
+    console.log('[STEP 2/10] Browser launched, creating page...');
     const page = await browser.newPage();
 
     // Set a desktop user agent
@@ -807,19 +845,21 @@ export async function fetchInstagramLink(
     );
 
     // Load cookies for authentication
+    console.log('[STEP 3/10] Loading cookies...');
     const cookies = await loadCookies();
     if (cookies.length === 0) {
+      console.log('[ERROR] No cookies found!');
       return {
         success: false,
         error: 'Instagram session not found. Please set up authentication cookies.',
       };
     }
 
-    console.log('Loading cookies...');
+    console.log(`[STEP 3/10] Loaded ${cookies.length} cookies, setting them...`);
     await page.setCookie(...cookies);
 
     // Navigate to Instagram first to establish session
-    console.log('Going to Instagram homepage...');
+    console.log('[STEP 4/10] Going to Instagram homepage...');
     await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle2', timeout: 30000 });
     await randomDelay(2000, 4000);
 
@@ -832,64 +872,78 @@ export async function fetchInstagramLink(
     });
 
     if (!isLoggedIn) {
-      console.error('Not logged in - session may have expired');
+      console.log('[ERROR] Not logged in - session may have expired');
       return {
         success: false,
         error: 'Session expired. Please update authentication cookies.',
       };
     }
 
-    console.log('Logged in successfully');
+    console.log('[STEP 4/10] Logged in successfully');
 
     // Navigate to the reel
-    console.log('Navigating to reel:', reelUrl);
+    console.log('[STEP 5/10] Navigating to reel:', reelUrl);
     await page.goto(reelUrl, { waitUntil: 'networkidle2', timeout: 30000 });
     await randomDelay(3000, 5000);
+    console.log('[STEP 5/10] Reel page loaded');
 
     // Extract creator username
-    console.log('Extracting creator username...');
+    console.log('[STEP 6/10] Extracting creator username...');
     const creatorUsername = await extractCreatorUsername(page);
     if (!creatorUsername) {
+      console.log('[ERROR] Could not find creator username');
       return {
         success: false,
         error: 'Could not identify the creator from this reel.',
       };
     }
-    console.log('Creator username:', creatorUsername);
+    console.log('[STEP 6/10] Creator username:', creatorUsername);
 
     // Follow the creator
-    console.log('Attempting to follow creator...');
+    console.log('[STEP 7/10] Attempting to follow creator...');
     await followCreator(page);
+    console.log('[STEP 7/10] Follow step completed');
 
     // Post comment with keyword
-    console.log('Posting comment with keyword:', keyword);
+    console.log('[STEP 8/10] Posting comment with keyword:', keyword);
     const commentPosted = await postComment(page, keyword);
     if (!commentPosted) {
+      console.log('[ERROR] Could not post comment');
       return {
         success: false,
         error: 'Could not post comment. The creator may have restricted comments.',
       };
     }
-    console.log('Comment posted successfully');
+    console.log('[STEP 8/10] Comment posted successfully');
 
     // Wait for DM to arrive
-    console.log(`Waiting ${DM_WAIT_TIME / 1000} seconds for creator to send DM...`);
+    console.log(`[STEP 9/10] Waiting ${DM_WAIT_TIME / 1000} seconds for creator to send DM...`);
     await new Promise(resolve => setTimeout(resolve, DM_WAIT_TIME));
+    console.log('[STEP 9/10] Wait completed, now fetching DM...');
 
     // Use the improved API-based approach to fetch DM link
-    console.log('Fetching DM link via Instagram API...');
+    console.log('[STEP 10/10] Fetching DM link via Instagram API...');
     let link: string | null = null;
 
     // Try the new cookie-based API approach (most reliable)
-    console.log('Using cookie-based Instagram API...');
-    const apiResult = await waitForDMLink(DM_POLL_TIMEOUT);
+    // Pass creatorUsername to filter DMs - ensures we only return links from THIS creator
+    console.log(`[STEP 10/10] Using Python instagrapi (filtering for @${creatorUsername})...`);
+    console.log(`[STEP 10/10] Timeout: ${DM_POLL_TIMEOUT/1000}s - THIS MAY TAKE A WHILE...`);
+
+    const apiStartTime = Date.now();
+    const apiResult = await waitForDMLink(DM_POLL_TIMEOUT, creatorUsername);
+    const apiDuration = ((Date.now() - apiStartTime) / 1000).toFixed(1);
+
+    console.log(`[STEP 10/10] API call completed in ${apiDuration}s`);
+    console.log('[STEP 10/10] API Result:', JSON.stringify(apiResult, null, 2));
 
     if (apiResult.success && (apiResult.link || apiResult.links)) {
       link = apiResult.link || (apiResult.links ? apiResult.links[0] : null);
-      console.log('Found link(s) via API:', apiResult.links || [link]);
+      console.log('[SUCCESS] Found link(s) via API:', apiResult.links || [link]);
 
       // If we got links from the API, return them immediately
       if (link) {
+        console.log('[SUCCESS] Returning result with link:', link);
         return {
           success: true,
           link,
@@ -901,26 +955,34 @@ export async function fetchInstagramLink(
 
     // If API fails, fall back to Puppeteer DOM scraping
     if (!link) {
-      console.log('API approach failed, trying Puppeteer DOM fallback...');
+      console.log('[STEP 10/10] API approach failed, trying Puppeteer DOM fallback...');
+      console.log('[STEP 10/10] API error was:', apiResult.error);
       const startTime = Date.now();
+      let attempt = 0;
 
       while (Date.now() - startTime < 30000) { // 30 second fallback timeout
+        attempt++;
+        console.log(`[STEP 10/10] DOM fallback attempt ${attempt}...`);
         link = await fetchLinkFromDM(page, creatorUsername);
-        if (link) break;
+        if (link) {
+          console.log('[SUCCESS] Found link via DOM fallback:', link);
+          break;
+        }
 
-        console.log('Link not found yet in DOM, waiting...');
+        console.log('[STEP 10/10] Link not found yet in DOM, waiting 5-8s...');
         await randomDelay(5000, 8000);
       }
     }
 
     if (!link) {
+      console.log('[FAILED] No link found after all attempts');
       return {
         success: false,
         error: 'No link received from creator. They may not have auto-reply enabled.',
       };
     }
 
-    console.log('Successfully retrieved link:', link);
+    console.log('[SUCCESS] Retrieved link:', link);
     return {
       success: true,
       link,
