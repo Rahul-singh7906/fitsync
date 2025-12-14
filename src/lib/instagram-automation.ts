@@ -587,7 +587,7 @@ async function fetchLinkFromDM(page: Page, creatorUsername: string): Promise<str
     page.on('response', responseHandler);
 
     console.log('Navigating to DM inbox...');
-    await page.goto('https://www.instagram.com/direct/inbox/', { waitUntil: 'networkidle2', timeout: 30000 });
+    await page.goto('https://www.instagram.com/direct/inbox/', { waitUntil: 'domcontentloaded', timeout: 60000 });
     await randomDelay(2000, 3000);
 
     // Dismiss any popups
@@ -860,7 +860,7 @@ export async function fetchInstagramLink(
 
     // Navigate to Instagram first to establish session
     console.log('[STEP 4/10] Going to Instagram homepage...');
-    await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle2', timeout: 30000 });
+    await page.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 60000 });
     await randomDelay(2000, 4000);
 
     // Check if logged in
@@ -883,7 +883,7 @@ export async function fetchInstagramLink(
 
     // Navigate to the reel
     console.log('[STEP 5/10] Navigating to reel:', reelUrl);
-    await page.goto(reelUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+    await page.goto(reelUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await randomDelay(3000, 5000);
     console.log('[STEP 5/10] Reel page loaded');
 
